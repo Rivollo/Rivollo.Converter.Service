@@ -9,7 +9,7 @@ import tempfile
 from core.config import settings
 from core.logging import setup_logging
 from db.session import SessionLocal
-from services.blob_service import download_glb, upload_usdz
+from services.blob_service import download_glb, stored_asset_url, upload_usdz
 from services.blender_service import run_blender_conversion
 from services.callback_service import post_callback
 from services.db_service import save_usdz_asset, update_product_status
@@ -66,7 +66,7 @@ async def run_job() -> None:
 
         logger.info(f"[Job {job_id}] Conversion succeeded — {usdz_url}")
 
-        blob_url = f"{settings.azure_blob_base_url.rstrip('/')}/{settings.storage_container}/{blob_path}"
+        blob_url = stored_asset_url(blob_path, usdz_url)
 
         db = SessionLocal()
         try:
