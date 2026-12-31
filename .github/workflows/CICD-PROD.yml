@@ -1,20 +1,62 @@
-name: CICD-Prod - Build, Push Docker Image to ACR & Deploy to Container App Job (Development)
+name: CICD-Prod - Build, Push Docker Image to GitHub Packages & Deploy to Container App Job (Production)
 
+# Manual only: merging to main deploys dev, never production.
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: 'Type "deploy" to confirm a production deployment'
+        required: true
+        type: string
+      reason:
+        description: "Why is this deployment happening?"
+        required: true
+        type: string
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+env:
+  # GitHub Packages (ghcr.io). Image paths must be lowercase, so the org is
+  # written out rather than taken from github.repository_owner ("Rivollo").
+  IMAGE_REGISTRY: "ghcr.io/rivollo"
+  # Not a secret: the API's AZURE_JOB_IMAGE must point at this same path.
+  IMAGE_NAME: rivollo-prod-convertor-jobs
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
+  confirm:
+    name: Confirm Deployment Intent
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check confirmation
+        env:
+          CONFIRM: ${{ github.event.inputs.confirm_deploy }}
+          REASON: ${{ github.event.inputs.reason }}
+        run: |
+          if [ "$CONFIRM" != "deploy" ]; then
+            echo 'Confirmation input must be exactly "deploy".' >&2
+            exit 1
+          fi
+          echo "Deployment confirmed by: ${GITHUB_ACTOR}"
+          echo "Reason: $REASON"
+
   build:
+    needs: confirm
     runs-on: ubuntu-latest
 
     environment:
       name: Prod
+
+    permissions:
+      contents: read
+      # push the image to GitHub Packages with the built-in GITHUB_TOKEN
+      packages: write
+      # Azure login (OIDC)
+      id-token: write
 
     steps:
       - name: Checkout
@@ -23,12 +65,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to ACR
+      - name: Login to GitHub Packages
         uses: docker/login-action@v3
         with:
-          registry: ${{ secrets.ACR_LOGIN_SERVER }}
-          username: ${{ secrets.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set tags
         id: tags
@@ -39,11 +81,11 @@ jobs:
           echo "TAG_NUM=${TAG_NUM}" >> $GITHUB_ENV
           echo "TAG_LATEST=${TAG_LATEST}" >> $GITHUB_ENV
 
-          echo "IMAGE_NUM=${{ secrets.ACR_LOGIN_SERVER }}/${{ secrets.IMAGE_NAME }}:${TAG_NUM}" >> $GITHUB_ENV
-          echo "IMAGE_LATEST=${{ secrets.ACR_LOGIN_SERVER }}/${{ secrets.IMAGE_NAME }}:${TAG_LATEST}" >> $GITHUB_ENV
+          echo "IMAGE_NUM=${IMAGE_REGISTRY}/${IMAGE_NAME}:${TAG_NUM}" >> $GITHUB_ENV
+          echo "IMAGE_LATEST=${IMAGE_REGISTRY}/${IMAGE_NAME}:${TAG_LATEST}" >> $GITHUB_ENV
 
           echo "Using numeric tag: ${TAG_NUM}"
-          echo "IMAGE_NUM set to: ${{ secrets.ACR_LOGIN_SERVER }}/${{ secrets.IMAGE_NAME }}:${TAG_NUM}"
+          echo "IMAGE_NUM set to: ${IMAGE_REGISTRY}/${IMAGE_NAME}:${TAG_NUM}"
 
       - name: Build and push (both numeric and latest)
         uses: docker/build-push-action@v6
@@ -56,6 +98,9 @@ jobs:
           tags: |
             ${{ env.IMAGE_NUM }}
             ${{ env.IMAGE_LATEST }}
+          # Links the GitHub package to this repo.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
       - name: Azure Login using OIDC
         uses: azure/login@v2
@@ -64,15 +109,9 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Configure ACR registry on Container App Job
-        run: |
-          az containerapp job registry set \
-            --name "${{ secrets.CONTAINER_APP_JOB_NAME }}" \
-            --resource-group "${{ secrets.RESOURCE_GROUP }}" \
-            --server "${{ secrets.ACR_LOGIN_SERVER }}" \
-            --username "${{ secrets.ACR_USERNAME }}" \
-            --password "${{ secrets.ACR_PASSWORD }}"
-
+      # No registry step here: the job's ghcr.io pull login is set once on the
+      # job itself. The GITHUB_TOKEN above expires when this run ends, so it
+      # can't be used as the job's pull credential.
       - name: Update Container App Job with latest image
         run: |
           az containerapp job update \
